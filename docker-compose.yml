@@ -1,0 +1,16 @@
+services:
+  db:
+    image: postgres:16
+    container_name: pt-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: predictterminal
+    ports:
+      - "5432:5432"
+    volumes:
+      - pt_pgdata:/var/lib/postgresql/data
+
+volumes:
+  pt_pgdata:

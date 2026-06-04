@@ -1,0 +1,304 @@
+// PredictTerminal database schema
+// Covers: users/interests, feeds, markets + price history, the knowledge
+// graph (entities + relations), articles + clusters, scored impacts, and
+// calibration reports. Mirrors the fields the scoring / ingest / calibration
+// modules read and write.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/* ----------------------------- enums ----------------------------- */
+
+enum Platform {
+  polymarket
+  kalshi
+}
+
+enum MarketStatus {
+  open
+  closed
+  resolved
+}
+
+enum Topic {
+  NFL
+  NBA
+  ECON
+  CRYPTO
+  POLITICS
+  TECH
+  OTHER
+}
+
+enum Direction {
+  bullish
+  bearish
+  neutral
+}
+
+enum FeedKind {
+  rss
+  googlenews
+  user
+}
+
+enum AttributionType {
+  official_statement
+  named_source
+  multiple_anonymous
+  single_anonymous
+  unsourced_rumor
+  opinion_analysis
+}
+
+enum Certainty {
+  definitive
+  probable
+  speculative
+  rumor
+}
+
+enum EntityType {
+  person
+  team
+  organization
+  league
+  policy
+  asset
+  other
+}
+
+/* ----------------------------- users ----------------------------- */
+
+model User {
+  id           String        @id @default(cuid())
+  email        String        @unique
+  name         String?
+  createdAt    DateTime      @default(now())
+  interests    Interest[]
+  savedMarkets SavedMarket[]
+}
+
+model Interest {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category   String // a Topic, or a free-form custom interest
+  entityName String?
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+}
+
+model SavedMarket {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  marketId  String
+  market    Market   @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, marketId])
+}
+
+/* ----------------------------- feeds ----------------------------- */
+
+model FeedSource {
+  id            String   @id @default(cuid())
+  kind          FeedKind
+  topic         Topic
+  url           String? // rss / user feeds
+  query         String? // googlenews search
+  sourceName    String?
+  enabled       Boolean  @default(true)
+  addedByUserId String? // set for user-added feeds (start low-credibility)
+  createdAt     DateTime @default(now())
+
+  @@index([topic])
+}
+
+/* ---------------------------- markets ---------------------------- */
+
+model Market {
+  id                 String       @id @default(cuid())
+  platform           Platform
+  externalId         String // the platform's market id
+  title              String
+  description        String?      @db.Text
+  currentProbability Float // 0-100
+  lastChange         Float? // 24h delta in pp, for the watchlist
+  marketUrl          String?
+  status             MarketStatus @default(open)
+  topic              Topic
+
+  // identifiers needed to pull price history later
+  clobTokenId  String? // Polymarket
+  seriesTicker String? // Kalshi
+  ticker       String? // Kalshi
+
+  closeTime DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  impacts      MarketImpact[]
+  priceHistory MarketPriceSnapshot[]
+  savedBy      SavedMarket[]
+  entityLinks  MarketEntity[]
+
+  @@unique([platform, externalId])
+  @@index([topic, status])
+}
+
+model MarketPriceSnapshot {
+  id          String   @id @default(cuid())
+  marketId    String
+  market      Market   @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  probability Float // 0-100
+  at          DateTime @default(now())
+
+  @@index([marketId, at])
+}
+
+/* ------------------------ knowledge graph ------------------------ */
+
+model Entity {
+  id             String     @id @default(cuid())
+  type           EntityType
+  name           String
+  normalizedName String // lowercased, for matching
+  createdAt      DateTime   @default(now())
+
+  articleLinks  ArticleEntity[]
+  marketLinks   MarketEntity[]
+  relationsFrom EntityRelation[] @relation("from")
+  relationsTo   EntityRelation[] @relation("to")
+
+  @@unique([type, normalizedName])
+}
+
+model EntityRelation {
+  id           String   @id @default(cuid())
+  fromEntityId String
+  toEntityId   String
+  relation     String // e.g. "plays_for", "member_of", "division_of"
+  from         Entity   @relation("from", fields: [fromEntityId], references: [id], onDelete: Cascade)
+  to           Entity   @relation("to", fields: [toEntityId], references: [id], onDelete: Cascade)
+  createdAt    DateTime @default(now())
+
+  @@unique([fromEntityId, toEntityId, relation])
+}
+
+model MarketEntity {
+  id       String @id @default(cuid())
+  marketId String
+  entityId String
+  market   Market @relation(fields: [marketId], references: [id], onDelete: Cascade)
+  entity   Entity @relation(fields: [entityId], references: [id], onDelete: Cascade)
+
+  @@unique([marketId, entityId])
+}
+
+model ArticleEntity {
+  id        String  @id @default(cuid())
+  articleId String
+  entityId  String
+  article   Article @relation(fields: [articleId], references: [id], onDelete: Cascade)
+  entity    Entity  @relation(fields: [entityId], references: [id], onDelete: Cascade)
+
+  @@unique([articleId, entityId])
+}
+
+/* ---------------------------- articles --------------------------- */
+
+model ArticleCluster {
+  id                      String    @id @default(cuid())
+  topic                   Topic
+  firstSeen               DateTime
+  representativeArticleId String?
+  createdAt               DateTime  @default(now())
+  articles                Article[]
+}
+
+model Article {
+  id          String   @id // app-supplied stable hash (see ingest/normalize.ts)
+  title       String
+  source      String
+  author      String?
+  url         String
+  publishedAt DateTime
+  summary     String?  @db.Text
+  body        String?  @db.Text
+  topic       Topic
+
+  dedupKey    String  @unique
+  contentHash String
+  clusterId   String?
+  cluster     ArticleCluster? @relation(fields: [clusterId], references: [id])
+
+  // sourcing assessment + fused credibility (written by the scorer)
+  attributionType    AttributionType?
+  certainty          Certainty?
+  distinctSourceCount Int?
+  sourcingEvidence   String[]         @default([])
+  sourcingQuality    Float?
+  sourcePrior        Float?
+  corroboration      Float?
+  credibility        Float?
+
+  // provenance
+  scoredAt      DateTime?
+  modelVersion  String?
+  promptVersion String?
+  tableVersion  String?
+
+  createdAt   DateTime        @default(now())
+  impacts     MarketImpact[]
+  entityLinks ArticleEntity[]
+
+  @@index([topic, publishedAt])
+  @@index([clusterId])
+}
+
+model MarketImpact {
+  id        String  @id @default(cuid())
+  articleId String
+  article   Article @relation(fields: [articleId], references: [id], onDelete: Cascade)
+  marketId  String
+  market    Market  @relation(fields: [marketId], references: [id], onDelete: Cascade)
+
+  direction                   Direction
+  confidenceScore             Int
+  relevanceScore              Int
+  impactMagnitude             Float
+  expectedMarketAdjustmentLow  Float
+  expectedMarketAdjustmentHigh Float
+  reasoning                   String    @db.Text
+
+  // derived + provenance
+  credibility   Float
+  signalScore   Int
+  modelVersion  String
+  promptVersion String
+  tableVersion  String
+  scoredAt      DateTime
+  priceAtScore  Float? // market price snapshot at scoring time (for calibration)
+
+  createdAt DateTime @default(now())
+
+  @@unique([articleId, marketId])
+  @@index([marketId, scoredAt])
+}
+
+/* -------------------------- calibration -------------------------- */
+
+model CalibrationReport {
+  id          String   @id @default(cuid())
+  generatedAt DateTime @default(now())
+  json        Json
+}
